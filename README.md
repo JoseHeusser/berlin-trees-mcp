@@ -111,6 +111,41 @@ claude mcp add berlin-trees -- node /Users/joseheusser/Projects/berlin-trees-mcp
 
 Then in a Claude Code session the tools are available automatically.
 
+### Option C — Hosted / remote server (Streamable HTTP)
+
+The same tools are also deployed as a live remote MCP server inside the SQL
+Consultant web app, so you do not need to run anything locally. It speaks the
+Streamable HTTP transport and is protected by a bearer token.
+
+- **Endpoint:** `https://sql-consultant.vercel.app/api/mcp`
+- **Auth:** `Authorization: Bearer <MCP_AUTH_TOKEN>`
+
+Claude Code:
+
+```bash
+claude mcp add --transport http berlin-trees-live \
+  https://sql-consultant.vercel.app/api/mcp \
+  --header "Authorization: Bearer <MCP_AUTH_TOKEN>"
+```
+
+Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "berlin-trees-live": {
+      "type": "http",
+      "url": "https://sql-consultant.vercel.app/api/mcp",
+      "headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }
+    }
+  }
+}
+```
+
+The hosted server is implemented with `mcp-handler` as a Next.js route at
+`app/api/[transport]/route.ts`, wrapped in a bearer-token check. It calls the
+same read-only `run_query` RPC, so it can never modify data.
+
 ---
 
 ## Try it (prompts for the Loom demo)
@@ -150,3 +185,79 @@ berlin-trees-mcp/
    `runQuery()`.
 4. `run_readonly_sql` is the escape hatch for arbitrary SELECTs.
 5. `main()` wires the server to stdio so any MCP client can talk to it.
+
+---
+
+## How to build your own MCP server (a short guide)
+
+MCP (Model Context Protocol) lets you expose your own data and actions as tools
+an AI client (Claude Desktop, Claude Code, etc.) can call. A server is small —
+three moving parts: a **server object**, one or more **tools**, and a
+**transport**. This repo is a working example; here is the general recipe.
+
+### 1. Scaffold
+
+```bash
+mkdir my-mcp && cd my-mcp && npm init -y
+npm install @modelcontextprotocol/sdk zod
+npm install -D typescript @types/node
+```
+
+Set `"type": "module"` in `package.json` and add a `tsconfig.json` targeting
+`Node16` module resolution (see this repo's `tsconfig.json`).
+
+### 2. Create the server and register a tool
+
+```ts
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+
+const server = new McpServer({ name: "my-server", version: "1.0.0" });
+
+// A tool = name + description + input schema (zod) + handler.
+server.tool(
+  "greet",
+  "Return a greeting for a name.",
+  { name: z.string().describe("Who to greet") },
+  async ({ name }) => ({
+    content: [{ type: "text", text: `Hello, ${name}!` }],
+  })
+);
+```
+
+Three rules that matter:
+- The **description** is how the model decides when to call the tool — write it
+  for the model, not for a human.
+- The **zod schema** is the tool's input contract; the client validates against it.
+- The handler returns `{ content: [{ type: "text", text }] }`.
+
+### 3. Pick a transport
+
+- **stdio** (local): the client spawns your process and talks over stdin/stdout.
+  Best for local/dev and for tools that touch your machine.
+  ```ts
+  await server.connect(new StdioServerTransport());
+  ```
+- **Streamable HTTP** (remote): host it behind a URL so anyone can connect.
+  The easy path on Next.js/Vercel is the `mcp-handler` package, which turns the
+  same `server.tool(...)` definitions into a route handler. Add your own auth
+  (e.g. a bearer-token check) before exposing it publicly. See
+  `app/api/[transport]/route.ts` in the SQL Consultant repo for a live example.
+
+### 4. Connect a client
+
+- Claude Code: `claude mcp add my-server -- node dist/index.js`
+- Claude Desktop: add it under `mcpServers` in `claude_desktop_config.json`.
+
+### Design tips learned building this one
+
+- **One safe bridge to your data.** Here every tool funnels through a single
+  read-only `run_query` RPC, so no tool can ever mutate data. Centralise the
+  risky boundary.
+- **Prefer a few semantic tools over one giant "run anything" tool** — the model
+  picks better, and you control the SQL. Keep a single escape-hatch tool for the
+  long tail.
+- **Escape and constrain inputs** even when a downstream layer is read-only.
+- **Put domain rules in the tool descriptions** (here: the umlaut/`unaccent`
+  rule), so the model gets them right without you post-processing.
